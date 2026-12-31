@@ -1,0 +1,100 @@
+name: publish
+
+# openprinthq.com: the plain pages of this repository, with the user guide (guide/) built into /guide.
+# The chapters live in norjms/openprinthq. Twice an hour this looks whether one changed there and publishes it, so no
+# key between the two repositories is needed. A pull request only builds.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event_name == 'pull_request' && github.ref || 'live' }}
+  cancel-in-progress: false
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    outputs:
+      chapters: ${{ steps.look.outputs.chapters }}
+      build: ${{ steps.look.outputs.build }}
+    steps:
+      - name: Is there something new?
+        id: look
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          git clone --quiet --bare --filter=blob:none --single-branch --branch main https://github.com/norjms/openprinthq chapters.git
+          chapters=$(git -C chapters.git log -1 --format=%H main -- docs/guide.md 'docs/guide-*.md' docs/guide)
+          live=$(curl -fsS "https://openprinthq.com/guide/chapters.txt?$GITHUB_RUN_ID" || true)
+          build=true
+          if [ "$EVENT" = schedule ] && [ "$chapters" = "$live" ]; then build=false; fi
+          echo "chapters $chapters, live ${live:-none}, build $build"
+          echo "chapters=$chapters" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+      - name: Keep the schedule on
+        # GitHub switches a schedule off after 60 days without a commit here. Switching it on again starts the count anew.
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/enable"
+
+  build:
+    needs: look
+    if: needs.look.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: norjms/openprinthq
+          path: openprinthq
+          fetch-depth: 0 # the last-changed day of a chapter comes from its history
+          filter: blob:none
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: guide/package-lock.json
+      - name: Build the guide
+        working-directory: guide
+        env:
+          OPHQ_REPO: ${{ github.workspace }}/openprinthq
+          ASTRO_TELEMETRY_DISABLED: 1
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Put the site together
+        env:
+          CHAPTERS: ${{ needs.look.outputs.chapters }}
+        run: |
+          mkdir _site
+          cp -r ./*.html favicon.svg pictures LICENSE README.md _site/
+          cp -r guide/dist _site/guide
+          printf '%s\n' "$CHAPTERS" > _site/guide/chapters.txt
+          for page in index.html support.html privacy.html guide/index.html guide/install/index.html; do test -s "_site/$page"; done
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
